@@ -1,0 +1,147 @@
+# PgBouncer vs Direct PostgreSQL: Connection Overhead Benchmark
+
+A small experiment measuring how much **connection pooling with PgBouncer** improves throughput when clients open a new connection for every transaction.
+
+## Goal
+
+PostgreSQL forks a new backend process for every client connection. Creating and destroying processes, plus authentication, is expensive compared to a trivial query. This experiment isolates that cost by running `SELECT 1` over and over with a fresh connection each time, first directly against PostgreSQL and then through PgBouncer.
+
+## Environment
+
+| Component | Details |
+|---|---|
+| OS | Ubuntu 24.04 (HP laptop) |
+| PostgreSQL server | 16.15 (port 5432) |
+| pgbench / psql client | 16.15 / 17.11 |
+| PgBouncer | port 6432, listening on 127.0.0.1 |
+| Auth | `scram-sha-256` |
+| Replication | 3 streaming replicas attached (walsenders), irrelevant to the test because `SELECT 1` generates no WAL |
+
+## PgBouncer configuration
+
+`/etc/pgbouncer/pgbouncer.ini`
+
+```ini
+[databases]
+postgres = host=127.0.0.1 port=5432 dbname=postgres connect_query='set app.dummy = apple'
+* = host=127.0.0.1 port=5432
+
+[pgbouncer]
+listen_addr = 127.0.0.1
+listen_port = 6432
+auth_type = scram-sha-256
+auth_file = /etc/pgbouncer/userlist.txt
+admin_users = admin
+pool_mode = statement        ; verified via SHOW POOLS (see Notes)
+default_pool_size = 2
+max_client_conn = 500
+logfile = /var/log/pgbouncer/pgbouncer.log
+pidfile = /tmp/pgbouncer.pid
+; server_tls_sslmode = disable
+; min_pool_size = 2
+; use semicolon for comments
+```
+
+Note: INI comments use `;` (or `#` in many parsers). A leading `:` is **not** a comment and caused a config error early in the experiment.
+
+## Test script
+
+`select.sql`
+
+```sql
+select 1
+```
+
+Created with `echo -n 'select 1' > select.sql`. pgbench does not need a trailing semicolon or newline for a single statement.
+
+## Commands
+
+Direct to PostgreSQL:
+
+```bash
+export PGPASSWORD=<password>
+date > logtest && pgbench -h localhost -U postgres -d postgres -j 2 -C -t 200 -c 20 -f select.sql && date >> logtest
+```
+
+Through PgBouncer (only the port changes):
+
+```bash
+date > logtest && pgbench -h localhost -p 6432 -U postgres -d postgres -j 2 -C -t 200 -c 20 -f select.sql && date >> logtest
+```
+
+### Flags explained
+
+| Flag | Meaning |
+|---|---|
+| `-t 200` | Transactions per client |
+| `-c 20` | 20 concurrent clients |
+| `-j 2` | 2 pgbench worker threads (clients must divide evenly by threads) |
+| `-C` | Open a **new connection for every transaction** (the key flag) |
+| `-f select.sql` | Run the custom script instead of the built-in workload |
+| `-h`, `-p`, `-U`, `-d` | Host, port, user, database |
+
+20 clients x 200 transactions = **4,000 connections** per run. (The original tutorial used `-t 1000`, which means 20,000 connections. At roughly 49 tps that takes around 7 to 10 minutes on this laptop, so the smaller run was used.)
+
+## Results
+
+| Run | tps (incl. reconnection) | Avg latency | Avg connection time |
+|---|---|---|---|
+| Direct to PostgreSQL (5432) | 48.76 | 410.1 ms | 40.8 ms |
+| PgBouncer, run 1 | 80.27 | 249.1 ms | 24.7 ms |
+| PgBouncer, run 2 | 92.73 | 215.7 ms | 21.4 ms |
+| PgBouncer, later run (after commenting out `min_pool_size` and `server_tls_sslmode`) | 106.35 | not recorded | not recorded |
+
+PgBouncer was roughly **1.7x to 2.2x faster** than going direct.
+
+### How to read the numbers
+
+- **tps**: transactions per second. Here one transaction means connect, run `SELECT 1`, disconnect.
+- **average connection time**: how long just the connect and authenticate step took.
+- **latency average**: the full transaction as seen by a client, including time spent waiting for CPU. With a fixed number of busy clients, `latency ~= clients / tps` (20 / 48.76 = 410 ms).
+
+## Observations
+
+- Direct runs created and destroyed one PostgreSQL backend process per connection (4,000 forks per run). Backends could be seen appearing and disappearing in `ps` and `pg_stat_activity`.
+- Through PgBouncer, only **2 server connections** were ever used, matching `default_pool_size = 2`:
+
+  ```
+  postgres: 16/main: postgres postgres localhost(53590) idle
+  postgres: 16/main: postgres postgres localhost(53594) idle
+  ```
+
+- `SHOW POOLS` after a run showed `sv_idle = 2`, `cl_waiting = 0`, `maxwait = 0`, so clients never queued for a server connection.
+- `SELECT 1` generates no WAL and no transaction ID, so replicas saw no extra traffic.
+
+## Why the gain is "only" about 2x
+
+PgBouncer removes the PostgreSQL fork, but each new client connection still pays for:
+
+- **SCRAM-SHA-256 authentication**, deliberately CPU-heavy, performed again by PgBouncer for every client.
+- **TLS handshake** if client-side SSL is enabled (the `psql` session showed TLSv1.3).
+- **CPU contention**: pgbench, PgBouncer and PostgreSQL all share the same laptop CPU, and PgBouncer is single-threaded.
+
+Ideas to see a bigger difference: run with `PGSSLMODE=disable`, repeat each configuration several times and average, or compare against a heavier workload.
+
+## Notes and caveats
+
+- **Pool mode**: the config file said `session`, but `SHOW POOLS` reported `statement` for the active pool. Always verify with `SHOW CONFIG;` / `SHOW POOLS;` after `RELOAD;`. Statement mode rejects multi-statement transactions and breaks session features, so `transaction` is the usual production choice.
+- **`min_pool_size`** keeps idle server connections open (per user/database pair, capped by `default_pool_size`). It helps with spiky traffic but did not change this benchmark, because the 2 connections were reused for all 4,000 clients.
+- **`server_idle_timeout`** (default 600 s) closes idle server connections above `min_pool_size`; **`server_lifetime`** (default 3600 s) recycles old ones.
+- Results come from single runs on a laptop with other background load, so differences of 10 to 15% between runs are within noise.
+- This measures connection cost, not query speed. Real applications with heavier queries will see different (usually larger) benefits from pooling, especially in reduced `max_connections` pressure and memory use.
+
+## Useful admin commands
+
+```bash
+psql -h 127.0.0.1 -p 6432 -U admin pgbouncer -c "SHOW POOLS;"
+psql -h 127.0.0.1 -p 6432 -U admin pgbouncer -c "SHOW SERVERS;"
+psql -h 127.0.0.1 -p 6432 -U admin pgbouncer -c "SHOW CONFIG;"
+psql -h 127.0.0.1 -p 6432 -U admin pgbouncer -c "RELOAD;"
+```
+
+## Takeaways
+
+1. Opening a connection per transaction is expensive in PostgreSQL because of process-per-connection and authentication.
+2. A connection pooler like PgBouncer reuses a few long-lived backends, so PostgreSQL is not forking thousands of processes.
+3. Remaining overhead (auth, TLS, CPU sharing) limits the gain in a single-machine test.
+4. Always confirm the running configuration rather than assuming the file on disk is what is active.
