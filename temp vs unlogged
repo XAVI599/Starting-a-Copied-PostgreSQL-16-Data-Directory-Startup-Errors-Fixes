@@ -1,0 +1,198 @@
+# PostgreSQL: Unlogged vs Temp Tables (Hands-on Experiments)
+
+Environment: PostgreSQL 16.15 (Ubuntu 24.04), 1 primary + 3 standbys (1 sync, 1 async, 1 delayed by 6h), psql 17.
+
+---
+
+## 1. Summary
+
+| | Unlogged | Temp |
+|---|---|---|
+| Visible to | all sessions | creating session only |
+| Schema | normal (`public`, ...) | `pg_temp_N` |
+| `relpersistence` | `u` | `t` |
+| Row data WAL-logged | no | no |
+| Catalog rows WAL-logged | yes | yes |
+| Buffers | shared buffers | session-local buffers |
+| File name | `<relfilenode>` | `t<backend>_<relfilenode>` |
+| Init fork (`_init`) | yes | no |
+| Clean restart | data kept | file deleted, table gone |
+| Crash | main fork replaced from `_init` (table empty, still exists) | file deleted, catalog row orphaned until cleanup |
+
+**Key point:** an unlogged table is NOT cleared on a normal restart. A clean shutdown checkpoint flushes its pages to disk. It is reset only during **crash recovery**, where PostgreSQL deletes the main fork and recreates it from the `_init` fork.
+
+---
+
+## 2. Temp tables: where they live
+
+```sql
+CREATE TEMP TABLE x (id int);
+SELECT pg_my_temp_schema();                  -- 0 before first temp object, OID after
+SELECT pg_my_temp_schema()::regnamespace;    -- e.g. pg_temp_5
+SELECT pg_relation_filepath('x');            -- e.g. base/5/t5_107345
+```
+
+- `N` in `pg_temp_N` is the **backend slot (backend ID)**, not the PID.
+  Example: PID `4400`, schema `pg_temp_3`, file `t3_107331`.
+- `pg_my_temp_schema()` returns `0` in a brand-new session; the temp schema is attached lazily on first temp object.
+- `::regnamespace` casts the OID to a name by looking it up in `pg_namespace`.
+- Schemas `pg_temp_N` / `pg_toast_temp_N` stay in `pg_namespace` and are reused by later sessions on the same slot.
+- Temp schema is searched implicitly (after `pg_catalog`), even though it is not in `search_path`:
+
+```sql
+SHOW search_path;               -- "$user", public
+SELECT current_schemas(true);   -- {pg_catalog,pg_temp_5,public}
+```
+
+List temp tables in the current session only:
+
+```sql
+SELECT relnamespace::regnamespace AS schema, relname
+FROM pg_class
+WHERE relnamespace = pg_my_temp_schema() AND relkind = 'r';
+```
+
+---
+
+## 3. Experiment: WAL for unlogged inserts
+
+```sql
+CREATE UNLOGGED TABLE unlogged_table (a int);
+SELECT pg_current_wal_lsn();   -- 2/DC0A0A20
+INSERT INTO unlogged_table SELECT * FROM generate_series(1,1000);
+SELECT pg_current_wal_lsn();   -- 2/DC0A0A88
+```
+
+LSN moved by only 104 bytes (`0x68`). `pg_waldump` shows why:
+
+```bash
+sudo -u postgres /usr/lib/postgresql/16/bin/pg_waldump \
+  -p /var/lib/postgresql/16/main/pg_wal -s 2/DC0A0A20 -e 2/DC0A0A88
+```
+
+```
+rmgr: Transaction len 46/46 tx: 8215 lsn: 2/DC0A0A20 desc: COMMIT ...
+rmgr: Standby     len 50/50 tx: 0    lsn: 2/DC0A0A50 desc: RUNNING_XACTS ...
+```
+
+- 46 bytes = commit record of the insert transaction.
+- 50 bytes = periodic `RUNNING_XACTS` snapshot (unrelated background record).
+- **No `Heap` / `Heap2 MULTI_INSERT` records**, so the 1000 rows were not WAL-logged.
+
+A normal (logged) table would show Heap records and tens of KB of WAL.
+
+---
+
+## 4. Experiment: files on disk (forks)
+
+```
+-rw------- 1 postgres postgres 40960 base/5/107342        main fork (1000 rows)
+-rw------- 1 postgres postgres 24576 base/5/107342_fsm    free space map
+-rw------- 1 postgres postgres     0 base/5/107342_init   init fork (empty template)
+```
+
+"Fork" = a separate layer of storage belonging to one relation (main, `_fsm`, `_vm`, `_init`), all sharing one relfilenode.
+
+- **FSM**: 1 byte per heap page, a max-tree used to find a page with free space for inserts. Only a hint.
+- **VM**: 2 bits per heap page (all-visible, all-frozen). Used for index-only scans and to let VACUUM skip pages. Must be accurate.
+- **init**: exists only for unlogged relations. Zero-length for a heap.
+
+---
+
+## 5. How unlogged tables are reset (the init fork)
+
+| Event | What happens |
+|---|---|
+| Clean shutdown / restart | Shutdown checkpoint flushes dirty pages. Data **kept**. |
+| Crash (`kill -9`, power loss) | Crash recovery deletes the main fork (and `_fsm`, `_vm`) and copies `_init` over it. Table is **empty but still exists**. |
+| Standby | Table exists but data is not replicated; not readable on a standby. |
+| Promotion | Unlogged tables are reset to empty. |
+
+Technically this is delete + copy from `_init`, not a TRUNCATE.
+
+### Test plan
+
+```sql
+INSERT INTO unlogged_table SELECT * FROM generate_series(1,1000);
+SELECT pg_relation_filepath('unlogged_table');
+```
+
+**Test 1: clean restart (expected: data kept)**
+
+```bash
+sudo systemctl restart postgresql@16-main
+sudo ls -l /var/lib/postgresql/16/main/base/5/107342*
+```
+```sql
+SELECT count(*) FROM unlogged_table;   -- expect 1000, main file still 40960 bytes
+```
+
+**Test 2: crash (expected: emptied). Lab only.**
+
+```bash
+ps aux | grep "postgres -D"            # find postmaster PID
+sudo kill -9 <postmaster_pid>
+sudo systemctl start postgresql@16-main
+sudo ls -l /var/lib/postgresql/16/main/base/5/107342*
+```
+```sql
+SELECT count(*) FROM unlogged_table;   -- expect 0, main file 0 bytes, _fsm gone
+```
+
+
+## 6. Temp table cleanup after restart / crash
+
+- Temp data files (`t<backend>_<relfilenode>`) and `pgsql_tmp` contents are deleted at server startup.
+- The `pg_class` rows were WAL-logged, so after a crash they can remain as **orphans** until a session reuses that slot and its temp schema is cleaned, or autovacuum drops them.
+- Temp tables are not processed by autovacuum (they live in one session's local buffers); run `VACUUM`/`ANALYZE` yourself in the same session if needed.
+
+---
+
+## 7. WAL generated by temp table lifecycle
+
+1. `CREATE TEMP TABLE`: catalog inserts (`pg_class`, `pg_attribute`, `pg_type`, `pg_depend`) + commit are WAL-logged.
+2. Row inserts: no WAL.
+3. Drop / session end: catalog deletes + commit are WAL-logged; later `VACUUM` of catalog tables also generates WAL (catalog bloat if many temp tables are created and dropped).
+
+---
+
+## 8. Side finding: sync replication stuck backends
+
+With `synchronous_standby_names` set and no sync standby connected:
+
+```
+WARNING: canceling wait for synchronous replication due to user request
+```
+
+`ps` showed extra backends alive after clients left:
+
+```
+postgres: 16/main: postgres postgres [local] idle waiting for 2/DC0388B0
+```
+
+These were waiting for the commit LSN to be acknowledged by the standby. Their temp tables stayed in `pg_class` (`pg_temp_4.t9`, `pg_temp_5.t2`) until the sync standby reconnected. Writes (including `CREATE TEMP TABLE`) hang without a sync standby, and stuck backends eat into `max_connections`.
+
+Check: `SELECT pid, wait_event FROM pg_stat_activity WHERE wait_event = 'SyncRep';`
+
+---
+
+# 9. Side finding: delayed standby crashed on startup
+
+Two standbys stayed up while the primary was unreachable; the delayed standby shut down:
+
+```
+FATAL: could not restore file "00000002.history" from archive: child process exited with exit code 255
+```
+
+- Streaming-only standbys: walreceiver fails and retries; the server stays up.
+- Delayed standby also had a `restore_command` using `rsync` over SSH. In standby mode the startup process runs it early, and an exit status above 125 (255 from SSH "No route to host") is treated as fatal.
+
+
+---
+
+## 11. Useful commands
+
+```sql
+ALTER TABLE unlogged_table SET LOGGED;     -- rewrites table
+ALTER TABLE unlogged_table SET UNLOGGED;
+```
