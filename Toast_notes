@@ -418,6 +418,14 @@ STEP 4  move MAIN columns out, ONLY if the row still does not fit in a PAGE
         (the limit here is the page, about 8 KB, not the 2 KB target)
 
 PLAIN columns are never touched.
- 
+
+Key points:
+
+Size decides the order within a loop. Strategy decides which loop a column belongs to and what happens to it. A MAIN column is handled after all EXTENDED/EXTERNAL columns, even if it is the biggest column in the row.
+EXTENDED and EXTERNAL compete together, ranked only by size. There is no "all EXTENDED first, then all EXTERNAL".
+Loop 1 is mainly compression. It moves a value out only when that single value is still over ~2032 bytes alone.
+Loop 2 is the normal move-out path.
+Each loop stops the moment the row fits. Remaining columns are left alone.
+What lands in the TOAST table is the compressed bytes for EXTENDED (if compression helped) and the raw bytes for EXTERNAL.
 Q: Values smaller than ~24 bytes?
 A: Never moved out, regardless of strategy.
