@@ -389,6 +389,35 @@ A: Only if the row still does not fit in a page after compression.
 Q: What if PLAIN columns alone exceed 2 KB?
 A: Row is stored as is if it fits in a page; otherwise "row is too
    big" error.
+
+
+
+
+
+---------------------------------------------------------------------
+
+
+
+loop
+
+LOOP 1  (while row > ~2032 bytes)
+    pick the BIGGEST EXTENDED/EXTERNAL column not yet visited
+    EXTENDED -> try to compress it
+    EXTERNAL -> just mark it as visited (never compressed)
+    if this ONE value is still > ~2032 bytes by itself -> move it out NOW
+    if the row now fits -> STOP everything
+
+LOOP 2  (while row > ~2032 bytes)
+    pick the BIGGEST EXTENDED/EXTERNAL value still inline (> ~24 bytes)
+    move it out to the TOAST table (leave an 18-byte pointer)
+    if the row now fits -> STOP
+
+STEP 3  compress MAIN columns inline, biggest first, while row > ~2032
+
+STEP 4  move MAIN columns out, ONLY if the row still does not fit in a PAGE
+        (the limit here is the page, about 8 KB, not the 2 KB target)
+
+PLAIN columns are never touched.
  
 Q: Values smaller than ~24 bytes?
 A: Never moved out, regardless of strategy.
