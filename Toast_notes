@@ -1,0 +1,394 @@
+=============================================================
+POSTGRESQL TOAST - NOTES AND QUERIES
+==============================================================
+ 
+--------------------------------------------------------------
+1. WHAT IS TOAST
+--------------------------------------------------------------
+TOAST = The Oversized-Attribute Storage Technique.
+A page is 8 KB and a row cannot span pages, so large column values
+are compressed and/or moved to a separate table (the TOAST table).
+ 
+ 
+--------------------------------------------------------------
+2. WHEN IS THE TOAST TABLE CREATED
+--------------------------------------------------------------
+- At CREATE TABLE (or ALTER TABLE ADD COLUMN) if the table has at
+  least one TOAST-capable column (text, varchar, bytea, jsonb, json,
+  numeric, arrays, xml ...).
+- Decided by COLUMN DATA TYPES only, not by data. An empty table
+  still gets one.
+- Not created if all columns are fixed-size (int, bigint, boolean...).
+- It is an ordinary table: pg_toast.pg_toast_<oid of parent table>,
+  with its own index on (chunk_id, chunk_seq).
+- It stays empty until a row gets too big.
+- TRUNCATE keeps the same TOAST table (same OID) but gives it a new
+  empty data file (new relfilenode). DROP TABLE drops it.
+ 
+ 
+--------------------------------------------------------------
+3. WHEN DATA IS MOVED / COMPRESSED
+--------------------------------------------------------------
+- Happens at write time (INSERT / UPDATE), inside PostgreSQL.
+- Trigger: the WHOLE ROW is larger than ~2 KB
+  (TOAST_TUPLE_THRESHOLD, about 1/4 of an 8 KB page, ~2032 bytes).
+- Target: PostgreSQL shrinks the row until it is under ~2 KB
+  (TOAST_TUPLE_TARGET, adjustable per table: toast_tuple_target).
+- Shrinking stops as soon as the row fits. It is NOT guaranteed to
+  reach 2 KB. If it cannot, the row is stored as is, provided it
+  fits in a page.
+- If the row cannot fit in a page after everything: error
+  "row is too big: size N, maximum size 8160".
+ 
+ 
+--------------------------------------------------------------
+4. STORAGE STRATEGIES (per column)
+--------------------------------------------------------------
+Strategy   Compress?   Move out of line?     Notes
+---------  ----------  --------------------  ----------------------------
+PLAIN      No          No                    Never touched. Fixed-size
+                                             types use it.
+EXTENDED   Yes         Yes                   Default for text, jsonb,
+                                             bytea ...
+EXTERNAL   No          Yes                   Good for substring access
+                                             on big text/bytea.
+MAIN       Yes         Only as last resort   Prefers staying inline.
+ 
+attstorage letters in pg_attribute: p=plain, m=main, e=external,
+x=extended.
+ 
+ 
+--------------------------------------------------------------
+5. THE ALGORITHM (heap_toast_insert_or_update, heaptoast.c)
+--------------------------------------------------------------
+Only columns bigger than ~24 bytes are candidates (see section 7).
+ 
+STEP 1 - Compress loop (EXTENDED + EXTERNAL columns together)
+  While row > ~2 KB:
+    - pick the BIGGEST EXTENDED/EXTERNAL column
+    - EXTENDED: try to compress it inline
+    - EXTERNAL: skip compression (it is only marked)
+    - if that value is by itself still > ~2 KB, move it out now
+ 
+STEP 2 - Move-out loop (same columns)
+  While row is still > ~2 KB:
+    - pick the biggest EXTENDED/EXTERNAL value still inline
+    - move it out to the TOAST table (leave an 18-byte pointer)
+ 
+STEP 3 - Compress MAIN columns inline
+  While row is still > ~2 KB, biggest MAIN column first.
+ 
+STEP 4 - Move MAIN columns out, LAST RESORT
+  Only if the row STILL does not fit in a PAGE (~8 KB limit,
+  not the 2 KB target).
+ 
+PLAIN columns are never touched.
+ 
+Key points:
+- Size only decides the order WITHIN a step. Strategy decides which
+  step a column belongs to. A MAIN column is handled after all
+  EXTENDED/EXTERNAL columns, even if it is the biggest column.
+- What lands in the TOAST table: the COMPRESSED bytes for EXTENDED
+  (if compression helped), the RAW bytes for EXTERNAL.
+ 
+ 
+--------------------------------------------------------------
+6. COMPRESSION
+--------------------------------------------------------------
+- Algorithms: pglz (default), lz4 (PostgreSQL 14+, if built with lz4).
+- Only for EXTENDED and MAIN columns, only when the row is over ~2 KB.
+- pglz does not try inputs under 32 bytes.
+- PostgreSQL compresses, then checks the result. If it did not save
+  enough (pglz default: about 25%), the compressed copy is thrown
+  away and the original is kept. Random data, md5 hex text, JPEG,
+  zip etc. often fail this.
+- Changing the compression setting affects only values written later.
+  Each value records its own method, so mixing is fine.
+- Reading a compressed value costs decompression. To read the end of
+  a compressed value, PostgreSQL must decompress from the start. With
+  EXTERNAL (uncompressed) it can fetch only the needed chunks.
+ 
+ 
+--------------------------------------------------------------
+7. POINTER SIZE AND THE ~24 BYTE MINIMUM
+--------------------------------------------------------------
+TOAST pointer on disk = 18 bytes:
+  2 bytes header (va_header + va_tag)
+  + 16 bytes varatt_external:
+      va_rawsize     4  original size
+      va_extinfo     4  stored size + compression method
+      va_valueid     4  chunk_id
+      va_toastrelid  4  OID of TOAST table
+The pointer is the same size no matter how big the value is.
+ 
+18 rounded to 8-byte alignment = 24. A value must be bigger than ~24
+bytes to be picked for moving out; otherwise the pointer would not be
+smaller than the value. This applies to EXTENDED and EXTERNAL alike.
+The size that counts is the size at the moment of selection (after
+compression for EXTENDED).
+ 
+ 
+--------------------------------------------------------------
+8. WHAT WE OBSERVED ON THE REAL SERVER
+--------------------------------------------------------------
+Table t6: x1,x2 EXTENDED; e1,e2 EXTERNAL; m MAIN; p PLAIN.
+ 
+ROW 1
+  Column  real_len  stored  method
+  x1      600       31      pglz
+  x2      600       27      pglz
+  e1      600       600     (none)
+  e2      595       595     (none)
+  m       2040      47      pglz
+  p       2990      2994    (none)
+ 
+  TOAST table afterwards had 4 chunk ids:
+    27 bytes   -> x2 (compressed)
+    31 bytes   -> x1 (compressed)
+    595 bytes  -> e2 (raw)
+    600 bytes  -> e1 (raw)
+  m and p stayed inline.
+ 
+  Why:
+  - Row stayed over 2 KB because of p (~3 KB, PLAIN, cannot shrink).
+  - So the loops kept going and moved x1, x2 (27/31 bytes, still above
+    ~24) and e1, e2 out, even though moving x1/x2 saves almost nothing.
+  - m was compressed to 47 bytes. The row (~3.2 KB) is over 2 KB but
+    fits in a page, so m was NOT moved (step 4 only runs when the row
+    does not fit in a page).
+ 
+ROW 2 (x1..e2 = 'a','b','c','d'; m = 6400 bytes of md5 text; p = ~3 KB)
+  - New chunk_id with 4 chunks / 6400 bytes = m.
+  - m was not compressed (md5 hex did not shrink enough), stored raw.
+  - Row would be ~9.4 KB, does not fit in a page, so m was moved out.
+  - 'a','b','c','d' stayed inline: smaller than a pointer.
+ 
+PLAIN tests on plain_test:
+  - 5000 bytes in a PLAIN column: stored inline, no TOAST use.
+  - Row too big error numbers: tuple size = 24 (header) + 4 (id)
+    + 4 (varlena header) + string length. repeat('a',9000) -> 9032,
+    repeat('a',8160) -> 8192, both over the max.
+  - Max tuple size 8160 = 8192 - MAXALIGN(24 page header + 4 line
+    pointer) = 8192 - 32. Largest string that fits here: 8128 chars.
+  - ctid shows (page, item): the 5000-byte row and the 8000-byte row
+    could not share a page, so the second went to page 1.
+ 
+Chunk size: about 1996 bytes (TOAST_MAX_CHUNK_SIZE for 8 KB pages).
+  6400 bytes -> 1996 + 1996 + 1996 + 412 = 4 chunks.
+ 
+ 
+--------------------------------------------------------------
+9. ALL POSTGRESQL QUERIES USED
+--------------------------------------------------------------
+ 
+-- 9.1 Basic TOAST demo --------------------------------------
+CREATE TABLE docs (id int, body text);
+ 
+SELECT reltoastrelid::regclass FROM pg_class WHERE relname = 'docs';
+ 
+INSERT INTO docs
+SELECT 1, string_agg(md5(random()::text), '') FROM generate_series(1, 1000);
+ 
+SELECT pg_size_pretty(pg_relation_size('docs'))        AS main_table,
+       pg_size_pretty(pg_relation_size(reltoastrelid)) AS toast_table
+FROM pg_class WHERE relname = 'docs';
+ 
+SELECT pg_column_size(body), length(body) FROM docs;
+ 
+-- view chunks (replace <oid> with the real name)
+SELECT chunk_id, chunk_seq, length(chunk_data) FROM pg_toast.pg_toast_<oid>;
+ 
+-- 9.2 Storage settings --------------------------------------
+ALTER TABLE t ALTER COLUMN body SET STORAGE EXTERNAL;
+ALTER TABLE t ALTER COLUMN body SET COMPRESSION lz4;
+ALTER TABLE t SET (toast_tuple_target = 4096);
+ 
+SELECT attname, attstorage
+FROM pg_attribute
+WHERE attrelid = 'articles'::regclass AND attnum > 0;
+ 
+-- 9.3 PLAIN column tests ------------------------------------
+CREATE TABLE plain_test (id int, data text);
+ALTER TABLE plain_test ALTER COLUMN data SET STORAGE PLAIN;
+ 
+INSERT INTO plain_test VALUES (1, repeat('a', 5000));   -- works
+INSERT INTO plain_test VALUES (2, repeat('a', 9000));   -- error
+INSERT INTO plain_test VALUES (2, repeat('a', 8160));   -- error
+INSERT INTO plain_test VALUES (2, repeat('a', 8000));   -- works
+INSERT INTO plain_test VALUES (3, repeat('a', 8128));   -- max that fits
+INSERT INTO plain_test VALUES (4, repeat('a', 8129));   -- error
+ 
+SELECT pg_column_size(data) AS stored, length(data) AS real_len
+FROM plain_test;
+ 
+SELECT ctid, id, length(data) FROM plain_test;
+ 
+SELECT pg_relation_size('plain_test') AS bytes,
+       pg_relation_size('plain_test') / 8192 AS pages;
+ 
+-- PLAIN plus EXTENDED column in the same row
+CREATE TABLE mixed (id int, p text, x text);
+ALTER TABLE mixed ALTER COLUMN p SET STORAGE PLAIN;
+ 
+INSERT INTO mixed
+SELECT 1, repeat('a', 3000), string_agg(md5(random()::text), '')
+FROM generate_series(1, 200);
+ 
+SELECT pg_column_size(p) AS p_size, pg_column_size(x) AS x_size FROM mixed;
+ 
+-- 9.4 TRUNCATE and TOAST ------------------------------------
+SELECT relname, oid, relfilenode, pg_relation_filepath(oid)
+FROM pg_class
+WHERE oid = 'plain_test'::regclass
+   OR oid = (SELECT reltoastrelid FROM pg_class
+             WHERE oid = 'plain_test'::regclass);
+ 
+TRUNCATE plain_test;
+-- run the SELECT above again: same oid, new relfilenode
+ 
+SELECT pg_relation_size('plain_test');   -- 0
+ 
+-- 9.5 Compression tests -------------------------------------
+CREATE TABLE comp_test (id int, compressible text, random_data text);
+ 
+INSERT INTO comp_test
+SELECT 1,
+       repeat('a', 10000),
+       (SELECT string_agg(md5(random()::text), '')
+        FROM generate_series(1, 200));
+ 
+SELECT length(compressible)                AS c_len,
+       pg_column_size(compressible)        AS c_stored,
+       pg_column_compression(compressible) AS c_method,
+       length(random_data)                 AS r_len,
+       pg_column_size(random_data)         AS r_stored,
+       pg_column_compression(random_data)  AS r_method
+FROM comp_test;
+ 
+ALTER TABLE comp_test ALTER COLUMN compressible SET STORAGE EXTERNAL;
+TRUNCATE comp_test;   -- then re-run INSERT and SELECT
+ 
+SET default_toast_compression = 'lz4';
+ 
+CREATE TABLE comp_demo (id int, body text);
+INSERT INTO comp_demo VALUES (1, repeat('the quick brown fox ', 500));
+ 
+SELECT length(body)                AS real_len,
+       pg_column_size(body)        AS stored,
+       pg_column_compression(body) AS method
+FROM comp_demo;
+ 
+ALTER TABLE comp_demo ALTER COLUMN body SET COMPRESSION lz4;
+TRUNCATE comp_demo;
+INSERT INTO comp_demo VALUES (1, repeat('the quick brown fox ', 500));
+ 
+INSERT INTO comp_demo
+SELECT 2, string_agg(md5(random()::text), '') FROM generate_series(1, 300);
+ 
+SELECT id, length(body), pg_column_size(body), pg_column_compression(body)
+FROM comp_demo;
+ 
+-- 9.6 The 6-column test table (t6) --------------------------
+DROP TABLE IF EXISTS t6;
+ 
+CREATE TABLE t6 (
+  id int,
+  x1 text,   -- EXTENDED (default)
+  x2 text,   -- EXTENDED (default)
+  e1 text,   -- EXTERNAL
+  e2 text,   -- EXTERNAL
+  m  text,   -- MAIN
+  p  text    -- PLAIN
+);
+ 
+ALTER TABLE t6 ALTER COLUMN e1 SET STORAGE EXTERNAL;
+ALTER TABLE t6 ALTER COLUMN e2 SET STORAGE EXTERNAL;
+ALTER TABLE t6 ALTER COLUMN m  SET STORAGE MAIN;
+ALTER TABLE t6 ALTER COLUMN p  SET STORAGE PLAIN;
+ 
+SELECT attname, attstorage
+FROM pg_attribute
+WHERE attrelid = 't6'::regclass AND attnum > 0;
+ 
+-- Row 1: readable, compressible text
+INSERT INTO t6 VALUES (
+  1,
+  repeat('postgres toast ', 40),
+  repeat('hello world ', 50),
+  repeat('external value ', 40),
+  repeat('another external ', 35),
+  repeat('main column ', 170),
+  repeat('plain column ', 230)
+);
+ 
+-- Stored size and compression method per column
+SELECT 'x1' AS col, length(x1) AS real_len, pg_column_size(x1) AS stored,
+       pg_column_compression(x1) AS method FROM t6
+UNION ALL SELECT 'x2', length(x2), pg_column_size(x2), pg_column_compression(x2) FROM t6
+UNION ALL SELECT 'e1', length(e1), pg_column_size(e1), pg_column_compression(e1) FROM t6
+UNION ALL SELECT 'e2', length(e2), pg_column_size(e2), pg_column_compression(e2) FROM t6
+UNION ALL SELECT 'm',  length(m),  pg_column_size(m),  pg_column_compression(m)  FROM t6
+UNION ALL SELECT 'p',  length(p),  pg_column_size(p),  pg_column_compression(p)  FROM t6;
+ 
+-- Which values were moved to the TOAST table (works on any version)
+SELECT reltoastrelid::regclass FROM pg_class WHERE relname = 't6';
+ 
+SELECT chunk_id, count(*) AS chunks, sum(length(chunk_data)) AS bytes
+FROM pg_toast.pg_toast_115548          -- use YOUR toast table name
+GROUP BY chunk_id
+ORDER BY bytes;
+ 
+-- One-step version in psql (\gexec runs the generated query)
+SELECT format('SELECT chunk_id, count(*), sum(length(chunk_data)) AS bytes
+               FROM %s GROUP BY chunk_id ORDER BY bytes', reltoastrelid::regclass)
+FROM pg_class WHERE relname = 't6' \gexec
+ 
+-- PostgreSQL 17+ only (failed on your older server)
+SELECT pg_column_toast_chunk_id(x1) AS x1, pg_column_toast_chunk_id(x2) AS x2,
+       pg_column_toast_chunk_id(e1) AS e1, pg_column_toast_chunk_id(e2) AS e2,
+       pg_column_toast_chunk_id(m)  AS m,  pg_column_toast_chunk_id(p)  AS p
+FROM t6;
+ 
+-- Check server version
+SELECT version();
+ 
+-- Row 2: m too big to fit in a page, forces MAIN out of line
+INSERT INTO t6 VALUES (
+  2, 'a', 'b', 'c', 'd',
+  (SELECT string_agg(md5(random()::text), '') FROM generate_series(1, 200)),
+  repeat('plain column ', 230)
+);
+ 
+-- Chunk sizes for one value (use the chunk_id from your output)
+SELECT chunk_id, chunk_seq, length(chunk_data)
+FROM pg_toast.pg_toast_115548
+WHERE chunk_id = 115557
+ORDER BY chunk_seq;
+ 
+ 
+--------------------------------------------------------------
+10. QUICK SUMMARY
+--------------------------------------------------------------
+Q: Is a TOAST table created?
+A: Decided by column data types, at CREATE TABLE / ADD COLUMN.
+ 
+Q: Is a value compressed or moved?
+A: Only if the whole row is > ~2 KB, and only if the column's
+   strategy allows it and the value is bigger than ~24 bytes.
+ 
+Q: Which column goes first?
+A: Largest first among EXTENDED/EXTERNAL; MAIN afterwards; PLAIN never.
+ 
+Q: What is stored in the TOAST table?
+A: Compressed bytes (EXTENDED, if compression helped) or raw bytes
+   (EXTERNAL, or incompressible data), in ~1996-byte chunks.
+ 
+Q: When does MAIN leave the main table?
+A: Only if the row still does not fit in a page after compression.
+ 
+Q: What if PLAIN columns alone exceed 2 KB?
+A: Row is stored as is if it fits in a page; otherwise "row is too
+   big" error.
+ 
+Q: Values smaller than ~24 bytes?
+A: Never moved out, regardless of strategy.
