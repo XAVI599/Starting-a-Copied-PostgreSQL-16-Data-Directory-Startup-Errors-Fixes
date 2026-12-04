@@ -1,0 +1,131 @@
+# PostgreSQL PGLZ Compression – Quick Reference
+
+## 1. Control Byte
+
+- Each control byte contains **8 bits**.
+- Each bit describes one item in the compressed stream.
+- `0` = Literal (uncompressed byte).
+- `1` = Back-reference (match).
+- Bits are processed from **bit 0 to bit 7** (least significant bit first).
+- A control byte can describe up to 8 items, not necessarily exactly 8.
+
+Example:
+
+```text
+Control byte: 02
+Binary:       00000010
+
+Bit 0 = 0 → Literal
+Bit 1 = 1 → Back-reference
+Bit 2 = 0 → Literal
+...
+```
+
+## 2. Literal
+
+A literal is simply a byte copied directly into the decompressed output.
+
+Example:
+
+```text
+61 → ASCII 'a'
+```
+
+A literal consumes one byte from the compressed stream.
+
+## 3. Back-reference
+
+A back-reference tells the decoder to copy previously decompressed data.
+
+It normally uses **two bytes**:
+
+| Byte | Bits | Purpose |
+|---|---|---|
+| First byte | Upper 4 bits | Upper 4 bits of offset |
+| First byte | Lower 4 bits | Encoded length |
+| Second byte | 8 bits | Lower 8 bits of offset |
+
+### Offset calculation
+
+Offset is a 12-bit value:
+
+```python
+offset = ((b1 & 0xF0) << 4) | b2
+```
+
+It specifies how far backwards to look from the current end of the decompressed output.
+
+### Length calculation
+
+For normal-length matches:
+
+```python
+length = (b1 & 0x0F) + 3
+```
+
+- Minimum match length = 3 bytes.
+- If the lower nibble is `0x0F`, the encoded length is extended using a third byte:
+
+```python
+length = 18 + extra_byte
+```
+
+## 4. Overlapping Copies
+
+Back-references are copied one byte at a time.
+
+Example:
+
+```text
+Existing output: ab
+Offset:          2
+Length:          5
+```
+
+The decoder repeatedly copies from two bytes behind:
+
+```text
+ab → ababa
+```
+
+This allows repeated patterns to be reconstructed even when the match is longer than the data that existed before copying began.
+
+## 5. Example
+
+Compressed stream:
+
+```text
+04 61 62 02 02 63 64
+```
+
+Control byte:
+
+```text
+04 = 00000100
+```
+
+Decoding:
+
+| Item | Data | Meaning |
+|---|---|---|
+| 1 | `61` | Literal `a` |
+| 2 | `62` | Literal `b` |
+| 3 | `02 02` | Back-reference: length 5, offset 2 |
+| 4 | `63` | Literal `c` |
+| 5 | `64` | Literal `d` |
+
+Final decompressed output:
+
+```text
+abababababcd
+```
+
+## 6. Important Concepts
+
+- Control bits describe items, not individual compressed bytes.
+- Literals consume 1 byte.
+- Normal back-references consume 2 bytes.
+- Extended back-references consume 3 bytes.
+- Offset refers to the decompressed output, not the compressed input.
+- Back-references support overlapping copies.
+- The decoder stops when the compressed input is exhausted, even if unused control bits remain.
