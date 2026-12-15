@@ -1,0 +1,55 @@
+POSTGRESQL TABLE-LEVEL LOCK CONFLICT TABLE
+==========================================================================================================================================
+X = the two lock modes conflict (the requester must wait).
+Blank = no conflict (both can be held at the same time).
+The table is symmetric: if A conflicts with B, B conflicts with A.
+
++------------------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+
+| Requested \ Held       |   AccShare  |   RowShare  |   RowExcl   |  ShUpdExcl  |    Share    |  ShRowExcl  |  Exclusive  |   AccExcl   |
++========================+=============+=============+=============+=============+=============+=============+=============+=============+
+| AccessShare            |             |             |             |             |             |             |             |      X      |
++------------------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+
+| RowShare               |             |             |             |             |             |             |      X      |      X      |
++------------------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+
+| RowExclusive           |             |             |             |             |      X      |      X      |      X      |      X      |
++------------------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+
+| ShareUpdateExclusive   |             |             |             |      X      |      X      |      X      |      X      |      X      |
++------------------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+
+| Share                  |             |             |      X      |      X      |             |      X      |      X      |      X      |
++------------------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+
+| ShareRowExclusive      |             |             |      X      |      X      |      X      |      X      |      X      |      X      |
++------------------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+
+| Exclusive              |             |      X      |      X      |      X      |      X      |      X      |      X      |      X      |
++------------------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+
+| AccessExclusive        |      X      |      X      |      X      |      X      |      X      |      X      |      X      |      X      |
++------------------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+-------------+
+
+COLUMN ABBREVIATIONS
+--------------------
+AccShare   = AccessShareLock
+RowShare   = RowShareLock
+RowExcl    = RowExclusiveLock
+ShUpdExcl  = ShareUpdateExclusiveLock
+Share      = ShareLock
+ShRowExcl  = ShareRowExclusiveLock
+Exclusive  = ExclusiveLock
+AccExcl    = AccessExclusiveLock
+
+TYPICAL COMMANDS PER MODE
+-------------------------
+AccessShare            SELECT
+RowShare               SELECT ... FOR UPDATE
+RowExclusive           INSERT / UPDATE / DELETE
+ShareUpdateExclusive   VACUUM, CREATE INDEX CONCURRENTLY
+Share                  CREATE INDEX (non-concurrent)
+ShareRowExclusive      Some ALTER TABLE, triggers
+Exclusive              REFRESH MATERIALIZED VIEW CONCURRENTLY
+AccessExclusive        DROP TABLE, ALTER TABLE, LOCK TABLE (default)
+
+QUICK NOTES
+-----------
+- AccessShare conflicts only with AccessExclusive.
+- RowExclusive does not conflict with itself, so many writers can work together.
+- Share conflicts with RowExclusive, so it blocks writers.
+- AccessExclusive conflicts with everything.
+- Locks are released only at COMMIT or ROLLBACK.
