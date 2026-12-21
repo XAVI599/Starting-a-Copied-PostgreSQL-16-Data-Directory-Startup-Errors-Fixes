@@ -1,0 +1,35 @@
+TRANSACTION ANOMALIES CHEAT SHEET (PostgreSQL)
+==============================================
+ 
+HOW TO IDENTIFY AN ANOMALY
+--------------------------
+An anomaly is not named by "read" or "write" alone. It is named by what
+T1 did before and after another transaction (T2) committed a change in
+the middle of T1.
+ 
+  1. Find the moment T2 commits a change in the middle of T1.
+     Almost every anomaly needs this.
+  2. Look at what T1 did BEFORE that moment (read or write, on which rows).
+  3. Look at what T1 does AFTER (read or write, same row or a different row).
+ 
+The conflicting pair of operations decides the name. Extra reads or writes
+on rows T2 never touched do not change it.
+ 
+ 
+ANOMALY TABLE
+-------------
++---------------------+--------------------------+----------------------+---------------------+
+| T1 before           | T2 in the middle         | T1 after             | Name                |
++---------------------+--------------------------+----------------------+---------------------+
+| read x              | write x, commit          | read x again         | Non-repeatable read |
+| read x              | write x and y, commit    | read y               | Read skew           |
+| read rows WHERE ... | insert/delete a matching | same query again     | Phantom read        |
+|                     | row, commit              |                      |                     |
+| read x              | write x, commit          | write x (based on    | Lost update         |
+|                     |                          | the old read)        |                     |
+| read x and y        | write y, commit          | write x (rule        | Write skew          |
+|                     |                          | depends on y)        |                     |
+| nothing             | write x, NOT committed   | read x               | Dirty read          |
++---------------------+--------------------------+----------------------+---------------------+
+
+
