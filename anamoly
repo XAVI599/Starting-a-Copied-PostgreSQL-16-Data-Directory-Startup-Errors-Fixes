@@ -18,18 +18,18 @@ on rows T2 never touched do not change it.
  
 ANOMALY TABLE
 -------------
-+---------------------+--------------------------+----------------------+---------------------+
-| T1 before           | T2 in the middle         | T1 after             | Name                |
-+---------------------+--------------------------+----------------------+---------------------+
-| read x              | write x, commit          | read x again         | Non-repeatable read |
-| read x              | write x and y, commit    | read y               | Read skew           |
-| read rows WHERE ... | insert/delete a matching | same query again     | Phantom read        |
-|                     | row, commit              |                      |                     |
-| read x              | write x, commit          | write x (based on    | Lost update         |
-|                     |                          | the old read)        |                     |
-| read x and y        | write y, commit          | write x (rule        | Write skew          |
-|                     |                          | depends on y)        |                     |
-| nothing             | write x, NOT committed   | read x               | Dirty read          |
-+---------------------+--------------------------+----------------------+---------------------+
++---------------------+-------------------------------+----------------------+---------------------+
+| T1 before           | T2 in the middle              | T1 after             | Name                |
++---------------------+-------------------------------+----------------------+---------------------+
+| read x              | write x, commit               | read x again         | Non-repeatable read |
+| read x              | write x and y, commit         | read y               | Read skew           |
+| read rows WHERE ... | insert/delete a matching      | same query again     | Phantom read        |
+|                     | row, commit                   |                      |                     |
+| read x              | write x, commit               | write x (based on    | Lost update         |
+|                     |                               | the old read)        |                     |
+| read x and y        | read x and y, write y, commit | write x (rule        | Write skew          |
+|                     |                               | depends on y)        |                     |
+| nothing             | write x, NOT committed        | read x               | Dirty read          |
++---------------------+-------------------------------+----------------------+---------------------+
 
 
