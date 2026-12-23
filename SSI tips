@@ -1,0 +1,78 @@
+SERIALIZABLE (SSI) - KEY POINTS
+===============================
+
+
+1. READING LEAVES A SIReadLock
+------------------------------
+Anything you read inside a Serializable transaction gets a SIReadLock
+(tuple, page or relation). It blocks nobody.
+
+It tracks FUTURE dependencies: when someone later writes that data,
+the writer finds the lock and records an arrow.
+
+
+2. THE XID IS LISTED AS SOON AS IT IS ASSIGNED
+----------------------------------------------
+On its first write, a Serializable transaction gets an xid. The xid is
+added to the serializable xid list immediately, before commit.
+
+    xid  ->  serializable record (vxid, arrows)
+
+
+3. READING A ROW YOU CANNOT SEE
+-------------------------------
+The writer may have written BEFORE you read, so there was no
+SIReadLock for it to find. You catch it from the row instead.
+
++------+----------------------------------------------+--------------+
+| Step | Check                                        | If no        |
++------+----------------------------------------------+--------------+
+|  1   | Is there an xmin / xmax change I can't see?  | nothing to do|
+|  2   | Is that xid in the serializable list?        | nothing to do|
+|  3   | Did it overlap with my snapshot?             | nothing to do|
+|  4   | Record the arrow: me -> writer               |              |
++------+----------------------------------------------+--------------+
+
+Note: being in the list does NOT by itself mean overlap.
+Overlap = xid >= my snapshot xmax, or xid in my xip list.
+(Aborted and own changes are ignored.)
+
+
+4. TWO WAYS AN ARROW IS CREATED  (reader -> writer)
+---------------------------------------------------
++---------------+--------------------+------------------------------+
+| Order         | Who records it     | Using                        |
++---------------+--------------------+------------------------------+
+| Read, write   | the writer         | the reader's SIReadLock      |
+| Write, read   | the reader         | xmin / xmax -> xid -> record |
++---------------+--------------------+------------------------------+
+
+The arrow is recorded immediately. It does not wait for commit.
+
+
+5. WHAT IS KEPT AFTER COMMIT
+----------------------------
+While an overlapping Serializable transaction is still open:
+
+    * the record (with its vxid)
+    * the xid -> record entry
+    * the SIReadLocks
+    * the arrows
+
+They are cleaned up after all overlapping ones finish.
+On rollback they are removed right away.
+
+
+6. WHEN YOU GET AN ERROR
+------------------------
+One arrow is fine. A pivot has an arrow IN and an arrow OUT.
+
+    T1 -> PIVOT -> T3     (error risk when T3 commits first;
+                           T1 and T3 can be the same transaction)
+
+ERROR:  could not serialize access due to read/write dependencies
+        among transactions
+DETAIL: Reason code: Canceled on identification as a pivot,
+        during write.
+
+Fix: ROLLBACK and retry the whole transaction.
